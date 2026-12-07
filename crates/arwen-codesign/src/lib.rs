@@ -1,37 +1,28 @@
-//! Fast ad-hoc code signing for Mach-O binaries.
+//! Ad-hoc code signing of Mach-O binaries, as `codesign --force --sign -`
+//! does, on any platform.
 //!
-//! This crate implements ad-hoc code signing (the equivalent of
-//! `codesign --force --sign -`) as a pure-Rust library. It works on any host
-//! platform — no Apple tooling required — and is designed for high-throughput
-//! use cases such as package installers that need to re-sign thousands of
-//! binaries after patching them.
+//! Patching a signed binary invalidates its signature, and macOS on arm64
+//! refuses to run a binary with an invalid signature. Package installers that
+//! patch binaries have to sign them again; this crate does it without
+//! starting a `codesign` process per binary.
 //!
-//! # APIs
-//!
-//! * [`adhoc_sign`] — sign a binary held in memory. Supports thin and fat
-//!   (universal) binaries.
-//! * [`adhoc_sign_file`] — sign a file in place (atomic replace, permissions
-//!   preserved). Thin binaries are processed in a single streaming pass.
-//! * [`adhoc_sign_in_place`] — re-sign an already signed binary through any
+//! * [`adhoc_sign`] signs a binary in memory, including each slice of a fat
+//!   binary.
+//! * [`adhoc_sign_file`] signs a file and replaces it atomically.
+//! * [`adhoc_sign_in_place`] re-signs a signed binary through any
 //!   [`Read`](std::io::Read) + [`Write`](std::io::Write) +
-//!   [`Seek`](std::io::Seek), writing only the blocks whose contents change.
-//!   Unchanged blocks of a reflinked (copy-on-write) file stay shared.
-//! * [`StreamingSigner`] — a [`std::io::Write`] adapter that signs a thin
-//!   binary while it is being written, enabling single-pass
-//!   "transform + sign" pipelines: bytes in, signed bytes out, no second
-//!   pass over the file.
-//! * [`verify`] — re-check all hashes and structural invariants of a signed
-//!   binary, on any host platform.
-//! * [`extract_entitlements`] / [`is_linker_signed`] / [`macho_kind`] —
-//!   helpers for inspecting existing binaries.
+//!   [`Seek`](std::io::Seek), writing only the blocks that change, so a
+//!   reflinked copy keeps sharing the rest with its original.
+//! * [`StreamingSigner`] signs a binary while it is written through it, so a
+//!   caller can patch and sign in one pass.
+//! * [`verify`] checks a signature.
 //!
 //! # Example
 //!
 //! ```no_run
 //! use arwen_codesign::{adhoc_sign_file, AdhocSignOptions, Entitlements, Identifier};
 //!
-//! // Equivalent to
-//! // `codesign --force --sign - --preserve-metadata=identifier,entitlements`:
+//! // `codesign --force --sign - --preserve-metadata=identifier,entitlements`
 //! let options = AdhocSignOptions::new(Identifier::Preserve { fallback: "libfoo.dylib" })
 //!     .with_entitlements(Entitlements::Preserve);
 //! adhoc_sign_file(std::path::Path::new("libfoo.dylib"), &options)?;
@@ -40,40 +31,25 @@
 //!
 //! # Cargo features
 //!
-//! * `parallel` — hash code pages in parallel with rayon (used by the
-//!   in-memory [`adhoc_sign`] path). Recommended when signing few, large
-//!   binaries; unnecessary when the caller already parallelizes across
-//!   files.
-//! * `asm` — use assembly implementations of SHA-256 (requires a C
-//!   toolchain).
+//! * `parallel` hashes pages on the rayon thread pool in [`adhoc_sign`].
+//!   It helps when signing a few large binaries, not when the caller
+//!   already signs many binaries in parallel.
+//! * `asm` uses assembly SHA-256, which needs a C toolchain.
 //!
-//! # Compatibility notes
+//! # Differences from `codesign`
 //!
-//! For a plain ad-hoc sign of a flat (non-bundle) file — no entitlements, no
-//! hardened runtime — the output is **byte-for-byte identical** to what
-//! Apple's `codesign --sign -` produces, the whole file including the
-//! signature's trailing zero padding. This is checked in the test suite by
-//! re-signing binaries that were signed by the real `codesign` and asserting
-//! the bytes match exactly (see `tests/codesign.rs`).
+//! Signing a binary without entitlements or hardened runtime gives the same
+//! bytes as `codesign --sign -`. The signature is a version `0x20400`
+//! CodeDirectory with SHA-256 page hashes, an empty Requirements blob and an
+//! empty CMS blob. The output differs from `codesign`'s, but is still valid,
+//! when:
 //!
-//! The signature is a version `0x20400` CodeDirectory with SHA-256 page
-//! hashes, an empty Requirements blob and an empty CMS signature wrapper.
-//! Known cases where the output is *not* bit-for-bit identical to codesign
-//! (all still valid signatures the kernel accepts):
-//!
-//! * Entitlements are embedded in plist form only (special slot 5); the
-//!   DER-encoded entitlements slot (slot 7) that `codesign` additionally
-//!   emits on macOS 12+ is not generated. This does not affect binaries
-//!   without entitlements — the common case for ad-hoc signing.
-//! * Hardened runtime signing emits a version `0x20400` CodeDirectory with
-//!   the `CS_RUNTIME` flag, without the "runtime version" field of version
-//!   `0x20500` directories.
-//! * The signature region is allocated as `content + 1 KiB`, rounded to 16
-//!   bytes, which matches `codesign --sign -` exactly. Signatures produced by
-//!   other `codesign` invocations (e.g. real identities) reserve a larger,
-//!   version-specific amount of slack for a CMS certificate; that padding
-//!   size is intentionally not reproduced, as it is neither documented nor
-//!   deterministic and has no effect on signature validity.
+//! * the binary has entitlements: they are stored as a plist only, without
+//!   the DER form `codesign` adds since macOS 12;
+//! * hardened runtime is enabled: the CodeDirectory stays at version
+//!   `0x20400`, without the runtime version field of version `0x20500`;
+//! * `codesign` reserved more room than the 1 KiB `codesign --sign -`
+//!   reserves, as it does for signatures with a certificate.
 
 mod blob;
 mod error;
@@ -83,86 +59,84 @@ mod sign;
 mod verify;
 
 pub use blob::{extract_entitlements, extract_identifier, is_linker_signed};
-pub use error::SignError;
-pub use macho::{macho_kind, MachOKind};
+pub use error::{InPlaceError, MalformedError, SignError, TooLargeError, VerificationError};
+pub use macho::{macho_kind, Endian, MachOKind};
 pub use sign::{adhoc_sign, adhoc_sign_file, adhoc_sign_in_place, StreamingSigner};
 pub use verify::{verify, SignatureInfo};
 
-/// Code signature magic numbers and constants.
+/// Magic numbers, slot indices and flags of code signatures.
 pub mod constants {
-    /// Magic number for embedded signature SuperBlob
+    /// The magic of an embedded signature SuperBlob.
     pub const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade0cc0;
-    /// Magic number for CodeDirectory blob
+    /// The magic of a CodeDirectory.
     pub const CSMAGIC_CODEDIRECTORY: u32 = 0xfade0c02;
-    /// Magic number for Requirements blob
+    /// The magic of a Requirements blob.
     pub const CSMAGIC_REQUIREMENTS: u32 = 0xfade0c01;
-    /// Magic number for BlobWrapper (used for CMS signature)
+    /// The magic of a blob wrapper, which holds the CMS signature.
     pub const CSMAGIC_BLOBWRAPPER: u32 = 0xfade0b01;
-    /// Magic number for embedded entitlements (plist format)
+    /// The magic of entitlements as a plist.
     pub const CSMAGIC_EMBEDDED_ENTITLEMENTS: u32 = 0xfade7171;
-    /// Magic number for embedded entitlements (DER format)
+    /// The magic of entitlements in DER.
     pub const CSMAGIC_EMBEDDED_ENTITLEMENTS_DER: u32 = 0xfade7172;
-    /// Slot index for CodeDirectory
+    /// The slot of the CodeDirectory.
     pub const CSSLOT_CODEDIRECTORY: u32 = 0;
-    /// Slot index for Info.plist (special slot -1)
+    /// The special slot of the Info.plist.
     pub const CSSLOT_INFOSLOT: u32 = 1;
-    /// Slot index for Requirements (special slot -2)
+    /// The special slot of the Requirements.
     pub const CSSLOT_REQUIREMENTS: u32 = 2;
-    /// Slot index for entitlements (special slot -5)
+    /// The special slot of the plist entitlements.
     pub const CSSLOT_ENTITLEMENTS: u32 = 5;
-    /// Slot index for DER entitlements (special slot -7)
+    /// The special slot of the DER entitlements.
     pub const CSSLOT_ENTITLEMENTS_DER: u32 = 7;
-    /// Slot index for CMS Signature
+    /// The slot of the CMS signature.
     pub const CSSLOT_SIGNATURESLOT: u32 = 0x10000;
-    /// SHA-256 hash type
+    /// The hash type of SHA-256.
     pub const CS_HASHTYPE_SHA256: u8 = 2;
-    /// Ad-hoc signature flag
+    /// The flag of an ad-hoc signature.
     pub const CS_ADHOC: u32 = 0x0002;
-    /// Hardened runtime flag (`codesign --options runtime`)
+    /// The flag of hardened runtime (`codesign --options runtime`).
     pub const CS_RUNTIME: u32 = 0x10000;
-    /// Linker-signed flag
+    /// The flag of a signature made by the linker.
     pub const CS_LINKER_SIGNED: u32 = 0x20000;
-    /// Main binary exec segment flag
+    /// The exec segment flag of a main executable.
     pub const CS_EXECSEG_MAIN_BINARY: u64 = 0x1;
-    /// Code signature page size (4 KiB)
+    /// The size of a hashed page.
     pub const CS_PAGE_SIZE: usize = 4096;
-    /// Code signature page size as log2
+    /// The size of a hashed page, as a power of two.
     pub const CS_PAGE_SIZE_LOG2: u8 = 12;
-    /// CodeDirectory version
+    /// The CodeDirectory version this crate writes.
     pub const CS_VERSION: u32 = 0x20400;
 }
 
-/// How to handle entitlements during ad-hoc signing.
+/// Which entitlements a new signature holds.
 #[derive(Debug, Clone, Default)]
 pub enum Entitlements<'a> {
     /// No entitlements.
     #[default]
     None,
-    /// Preserve existing entitlements from the binary's current signature
-    /// (the equivalent of `codesign --preserve-metadata=entitlements`).
+    /// The entitlements of the existing signature, as
+    /// `codesign --preserve-metadata=entitlements` keeps them. A binary
+    /// without them gets none.
     ///
-    /// Not supported by [`StreamingSigner`]; extract the entitlements up
-    /// front with [`extract_entitlements`] and pass [`Entitlements::Custom`]
-    /// instead.
+    /// [`StreamingSigner`] does not support this; pass the result of
+    /// [`extract_entitlements`] as [`Entitlements::Custom`] instead.
     Preserve,
-    /// Use custom entitlements plist data.
+    /// This entitlements plist.
     Custom(&'a [u8]),
 }
 
-/// Which identifier to embed in the signature.
+/// Which identifier a new signature holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Identifier<'a> {
-    /// Embed this identifier. Apple's `codesign` derives it from the file
-    /// name when signing with `-`; passing the file name is a good default.
+    /// This identifier. `codesign --sign -` uses the file name.
     Custom(&'a str),
-    /// Keep the identifier of the binary's existing signature (the
-    /// equivalent of `codesign --preserve-metadata=identifier`). `fallback`
-    /// is embedded when the binary has no signature to take it from.
+    /// The identifier of the existing signature, as
+    /// `codesign --preserve-metadata=identifier` keeps it.
     ///
-    /// Not supported by [`StreamingSigner`]; read the identifier up front
-    /// with [`extract_identifier`] and pass [`Identifier::Custom`] instead.
+    /// [`StreamingSigner`] does not support this; pass the result of
+    /// [`extract_identifier`] as [`Identifier::Custom`] instead.
     Preserve {
-        /// The identifier for binaries without an existing signature.
+        /// The identifier of a binary without a signature.
         fallback: &'a str,
     },
 }
@@ -179,7 +153,7 @@ impl<'a> From<&'a String> for Identifier<'a> {
     }
 }
 
-/// Options for ad-hoc code signing.
+/// What a new signature holds.
 ///
 /// # Example
 ///
@@ -192,21 +166,21 @@ impl<'a> From<&'a String> for Identifier<'a> {
 /// ```
 #[derive(Debug, Clone)]
 pub struct AdhocSignOptions<'a> {
-    /// The identifier to embed in the signature.
+    /// The identifier.
     pub identifier: Identifier<'a>,
-    /// Enable hardened runtime (equivalent to `codesign --options runtime`).
+    /// Whether to enable hardened runtime (`codesign --options runtime`).
     pub hardened_runtime: bool,
-    /// How to handle entitlements.
+    /// The entitlements.
     pub entitlements: Entitlements<'a>,
-    /// Set the linker-signed flag (`CS_LINKER_SIGNED`). Use this when
-    /// emulating a linker signature; plain `codesign --sign -` does not set
-    /// it, even when re-signing a linker-signed binary.
+    /// Whether to mark the signature as made by the linker
+    /// ([`CS_LINKER_SIGNED`](constants::CS_LINKER_SIGNED)). `codesign` does
+    /// not set this, even when it re-signs a binary the linker signed.
     pub linker_signed: bool,
 }
 
 impl<'a> AdhocSignOptions<'a> {
-    /// Create new options with just an identifier (no hardened runtime, no
-    /// entitlements). A `&str` is embedded as [`Identifier::Custom`].
+    /// Creates options with `identifier` and no entitlements, hardened
+    /// runtime or linker flag. A `&str` becomes an [`Identifier::Custom`].
     pub fn new(identifier: impl Into<Identifier<'a>>) -> Self {
         Self {
             identifier: identifier.into(),
@@ -216,19 +190,19 @@ impl<'a> AdhocSignOptions<'a> {
         }
     }
 
-    /// Enable hardened runtime.
+    /// Enables hardened runtime.
     pub fn with_hardened_runtime(mut self) -> Self {
         self.hardened_runtime = true;
         self
     }
 
-    /// Set entitlements handling.
+    /// Sets the entitlements.
     pub fn with_entitlements(mut self, entitlements: Entitlements<'a>) -> Self {
         self.entitlements = entitlements;
         self
     }
 
-    /// Set the linker-signed flag.
+    /// Marks the signature as made by the linker.
     pub fn with_linker_signed(mut self) -> Self {
         self.linker_signed = true;
         self

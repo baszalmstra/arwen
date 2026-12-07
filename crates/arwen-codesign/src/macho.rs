@@ -1,11 +1,12 @@
-//! Minimal, bounds-checked Mach-O parsing for code signing.
+//! Reading the parts of a Mach-O file that signing needs: the header and the
+//! `LC_SEGMENT`, `LC_SEGMENT_64` and `LC_CODE_SIGNATURE` load commands.
 //!
-//! This module deliberately parses only the small subset of the Mach-O format
-//! that code signing needs (the header, `LC_SEGMENT{,_64}` and
-//! `LC_CODE_SIGNATURE` load commands). All reads are bounds-checked so that
-//! malformed or truncated input produces an error instead of a panic.
+//! Every read is bounds-checked, so malformed input returns an error rather
+//! than panicking.
 
-use crate::error::SignError;
+use std::str;
+
+use crate::error::{MalformedError, SignError};
 
 pub(crate) const MH_MAGIC: u32 = 0xfeed_face;
 pub(crate) const MH_MAGIC_64: u32 = 0xfeed_facf;
@@ -16,406 +17,447 @@ pub(crate) const LC_SEGMENT: u32 = 0x1;
 pub(crate) const LC_SEGMENT_64: u32 = 0x19;
 pub(crate) const LC_CODE_SIGNATURE: u32 = 0x1d;
 
-/// `MH_EXECUTE`: the file is a main executable.
+/// The `filetype` of a main executable.
 pub(crate) const MH_EXECUTE: u32 = 0x2;
 
-/// Size of a `linkedit_data_command` (`LC_CODE_SIGNATURE`).
+/// The size of an `LC_CODE_SIGNATURE` load command
+/// (`linkedit_data_command`).
 pub(crate) const LC_CODE_SIGNATURE_SIZE: usize = 16;
 
-/// Upper bound on `sizeofcmds` that we are willing to buffer. Real binaries
-/// have load commands in the tens of kilobytes; 16 MiB is a generous sanity
-/// limit that protects the streaming signer from unbounded buffering when fed
-/// garbage.
-pub(crate) const MAX_SIZEOFCMDS: usize = 16 * 1024 * 1024;
+/// The largest `sizeofcmds` accepted. Real load commands take tens of KiB;
+/// the limit keeps [`crate::StreamingSigner`] from buffering without bound on
+/// corrupt input.
+pub(crate) const MAX_LOAD_COMMANDS_SIZE: usize = 16 * 1024 * 1024;
 
-/// The kind of Mach-O file, as determined from the first four bytes.
+/// The byte order of a binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Endian {
+    /// Least significant byte first, as on x86-64 and arm64.
+    Little,
+    /// Most significant byte first, as in fat headers.
+    Big,
+}
+
+impl Endian {
+    fn u32_from_bytes(self, bytes: [u8; 4]) -> u32 {
+        match self {
+            Endian::Little => u32::from_le_bytes(bytes),
+            Endian::Big => u32::from_be_bytes(bytes),
+        }
+    }
+
+    fn u64_from_bytes(self, bytes: [u8; 8]) -> u64 {
+        match self {
+            Endian::Little => u64::from_le_bytes(bytes),
+            Endian::Big => u64::from_be_bytes(bytes),
+        }
+    }
+
+    fn u32_to_bytes(self, value: u32) -> [u8; 4] {
+        match self {
+            Endian::Little => value.to_le_bytes(),
+            Endian::Big => value.to_be_bytes(),
+        }
+    }
+
+    fn u64_to_bytes(self, value: u64) -> [u8; 8] {
+        match self {
+            Endian::Little => value.to_le_bytes(),
+            Endian::Big => value.to_be_bytes(),
+        }
+    }
+}
+
+/// The kind of a Mach-O file, read from its magic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MachOKind {
-    /// A thin 32-bit Mach-O binary.
+    /// A 32-bit binary for one architecture.
     Thin32 {
-        /// Whether the binary is little-endian.
-        little_endian: bool,
+        /// The byte order of the binary.
+        endian: Endian,
     },
-    /// A thin 64-bit Mach-O binary.
+    /// A 64-bit binary for one architecture.
     Thin64 {
-        /// Whether the binary is little-endian.
-        little_endian: bool,
+        /// The byte order of the binary.
+        endian: Endian,
     },
-    /// A fat (universal) binary containing multiple architecture slices.
+    /// A fat (universal) binary with slices for several architectures.
     Fat,
-    /// A fat (universal) binary with 64-bit fat headers.
+    /// A fat binary with 64-bit offsets (`FAT_MAGIC_64`).
     Fat64,
 }
 
 impl MachOKind {
-    /// Whether this is a thin (single-architecture) Mach-O binary.
+    /// Whether the binary is for one architecture, rather than fat.
     pub fn is_thin(&self) -> bool {
-        matches!(self, MachOKind::Thin32 { .. } | MachOKind::Thin64 { .. })
+        match self {
+            MachOKind::Thin32 { .. } | MachOKind::Thin64 { .. } => true,
+            MachOKind::Fat | MachOKind::Fat64 => false,
+        }
     }
 
+    /// The size of the header: `mach_header`, `mach_header_64` or
+    /// `fat_header`.
     pub(crate) fn header_size(&self) -> usize {
         match self {
             MachOKind::Thin32 { .. } => 28,
             MachOKind::Thin64 { .. } => 32,
-            // Fat header: magic + nfat_arch
             MachOKind::Fat | MachOKind::Fat64 => 8,
         }
     }
-
-    pub(crate) fn little_endian(&self) -> bool {
-        match self {
-            MachOKind::Thin32 { little_endian } | MachOKind::Thin64 { little_endian } => {
-                *little_endian
-            }
-            // Fat headers are always big-endian.
-            MachOKind::Fat | MachOKind::Fat64 => false,
-        }
-    }
 }
 
-/// Classify the first bytes of a file as a Mach-O binary (or not).
+/// Returns the kind of Mach-O file that `bytes`, the start of a file, begins.
 ///
-/// Returns `None` if `bytes` is shorter than four bytes or does not start
-/// with a known Mach-O magic number.
+/// Returns `None` when `bytes` is shorter than four bytes or does not start
+/// with a Mach-O magic.
 pub fn macho_kind(bytes: &[u8]) -> Option<MachOKind> {
-    let magic_bytes: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
-    let le = u32::from_le_bytes(magic_bytes);
-    let be = u32::from_be_bytes(magic_bytes);
-    match (le, be) {
-        (MH_MAGIC_64, _) => Some(MachOKind::Thin64 {
-            little_endian: true,
-        }),
-        (_, MH_MAGIC_64) => Some(MachOKind::Thin64 {
-            little_endian: false,
-        }),
-        (MH_MAGIC, _) => Some(MachOKind::Thin32 {
-            little_endian: true,
-        }),
-        (_, MH_MAGIC) => Some(MachOKind::Thin32 {
-            little_endian: false,
-        }),
-        (_, FAT_MAGIC) => Some(MachOKind::Fat),
-        (_, FAT_MAGIC_64) => Some(MachOKind::Fat64),
-        _ => None,
+    let magic: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
+    let little = u32::from_le_bytes(magic);
+    let big = u32::from_be_bytes(magic);
+    if little == MH_MAGIC_64 {
+        Some(MachOKind::Thin64 {
+            endian: Endian::Little,
+        })
+    } else if big == MH_MAGIC_64 {
+        Some(MachOKind::Thin64 {
+            endian: Endian::Big,
+        })
+    } else if little == MH_MAGIC {
+        Some(MachOKind::Thin32 {
+            endian: Endian::Little,
+        })
+    } else if big == MH_MAGIC {
+        Some(MachOKind::Thin32 {
+            endian: Endian::Big,
+        })
+    } else if big == FAT_MAGIC {
+        Some(MachOKind::Fat)
+    } else if big == FAT_MAGIC_64 {
+        Some(MachOKind::Fat64)
+    } else {
+        None
     }
 }
 
-fn oob(what: &str) -> SignError {
-    SignError::Malformed(format!("unexpected end of data while reading {what}"))
+fn unexpected_end(field: &'static str) -> SignError {
+    MalformedError::UnexpectedEnd { field }.into()
 }
 
-pub(crate) fn read_u32(data: &[u8], offset: usize, le: bool, what: &str) -> Result<u32, SignError> {
-    let bytes: [u8; 4] = data
-        .get(offset..offset + 4)
-        .ok_or_else(|| oob(what))?
-        .try_into()
-        .expect("slice is 4 bytes");
-    Ok(if le {
-        u32::from_le_bytes(bytes)
-    } else {
-        u32::from_be_bytes(bytes)
-    })
+/// Returns the `N` bytes of `data` at `offset`, naming `field` in the error
+/// when `data` is too short.
+fn read_bytes<const N: usize>(
+    data: &[u8],
+    offset: usize,
+    field: &'static str,
+) -> Result<[u8; N], SignError> {
+    offset
+        .checked_add(N)
+        .and_then(|end| data.get(offset..end))
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| unexpected_end(field))
 }
 
-pub(crate) fn read_u64(data: &[u8], offset: usize, le: bool, what: &str) -> Result<u64, SignError> {
-    let bytes: [u8; 8] = data
-        .get(offset..offset + 8)
-        .ok_or_else(|| oob(what))?
-        .try_into()
-        .expect("slice is 8 bytes");
-    Ok(if le {
-        u64::from_le_bytes(bytes)
-    } else {
-        u64::from_be_bytes(bytes)
-    })
+/// Reads the `u32` `field` at `offset`.
+pub(crate) fn read_u32(
+    data: &[u8],
+    offset: usize,
+    endian: Endian,
+    field: &'static str,
+) -> Result<u32, SignError> {
+    Ok(endian.u32_from_bytes(read_bytes(data, offset, field)?))
 }
 
+/// Reads the `u64` `field` at `offset`.
+pub(crate) fn read_u64(
+    data: &[u8],
+    offset: usize,
+    endian: Endian,
+    field: &'static str,
+) -> Result<u64, SignError> {
+    Ok(endian.u64_from_bytes(read_bytes(data, offset, field)?))
+}
+
+fn write_bytes(data: &mut [u8], offset: usize, bytes: &[u8]) -> Result<(), SignError> {
+    offset
+        .checked_add(bytes.len())
+        .and_then(|end| data.get_mut(offset..end))
+        .ok_or_else(|| unexpected_end("load commands"))?
+        .copy_from_slice(bytes);
+    Ok(())
+}
+
+/// Writes `value` at `offset`.
 pub(crate) fn write_u32(
     data: &mut [u8],
     offset: usize,
     value: u32,
-    le: bool,
+    endian: Endian,
 ) -> Result<(), SignError> {
-    let target = data
-        .get_mut(offset..offset + 4)
-        .ok_or_else(|| oob("write target"))?;
-    target.copy_from_slice(&if le {
-        value.to_le_bytes()
-    } else {
-        value.to_be_bytes()
-    });
-    Ok(())
+    write_bytes(data, offset, &endian.u32_to_bytes(value))
 }
 
+/// Writes `value` at `offset`.
 pub(crate) fn write_u64(
     data: &mut [u8],
     offset: usize,
     value: u64,
-    le: bool,
+    endian: Endian,
 ) -> Result<(), SignError> {
-    let target = data
-        .get_mut(offset..offset + 8)
-        .ok_or_else(|| oob("write target"))?;
-    target.copy_from_slice(&if le {
-        value.to_le_bytes()
-    } else {
-        value.to_be_bytes()
-    });
-    Ok(())
+    write_bytes(data, offset, &endian.u64_to_bytes(value))
 }
 
-/// The `LC_CODE_SIGNATURE` load command of a binary.
+/// An `LC_CODE_SIGNATURE` load command.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct CodeSigCmd {
-    /// File offset of the load command itself.
-    pub cmd_offset: usize,
-    /// File offset of the signature data (`dataoff`).
+pub(crate) struct CodeSignatureCommand {
+    /// The file offset of the load command.
+    pub command_offset: usize,
+    /// The file offset of the signature (`dataoff`).
     pub data_offset: u32,
-    /// Size of the signature data (`datasize`).
+    /// The size of the signature region (`datasize`).
     pub data_size: u32,
 }
 
-/// The `__LINKEDIT` segment load command of a binary.
+/// The load command of the `__LINKEDIT` segment.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct LinkeditCmd {
-    /// File offset of the load command itself.
-    pub cmd_offset: usize,
-    /// File offset of the segment (`fileoff`).
-    pub fileoff: u64,
-    /// File size of the segment (`filesize`).
-    pub filesize: u64,
+pub(crate) struct LinkeditCommand {
+    /// The file offset of the load command.
+    pub command_offset: usize,
+    /// The file offset of the segment (`fileoff`).
+    pub file_offset: u64,
+    /// The size of the segment in the file (`filesize`).
+    pub file_size: u64,
 }
 
-/// Information extracted from the Mach-O header and load commands that is
-/// needed for code signing.
+/// What signing needs from the header and load commands of a thin binary.
 #[derive(Debug, Clone)]
 pub(crate) struct LoadInfo {
-    pub little_endian: bool,
+    pub endian: Endian,
     pub is_64bit: bool,
-    pub header_size: usize,
-    pub ncmds: u32,
-    pub sizeofcmds: usize,
+    /// The number of load commands (`ncmds`).
+    pub command_count: u32,
+    /// The size of the load commands (`sizeofcmds`).
+    pub commands_size: usize,
     pub is_executable: bool,
-    pub codesig: Option<CodeSigCmd>,
-    pub linkedit: Option<LinkeditCmd>,
-    pub text_fileoff: u64,
-    pub text_filesize: u64,
-    /// The smallest non-zero file offset of any section; used to determine
-    /// how much zero padding is available after the load commands.
+    pub code_signature: Option<CodeSignatureCommand>,
+    pub linkedit: Option<LinkeditCommand>,
+    pub text_file_offset: u64,
+    pub text_file_size: u64,
+    /// The lowest non-zero file offset of a section. The load commands can
+    /// grow up to here.
     pub first_section_offset: u64,
 }
 
 impl LoadInfo {
-    /// End of the load commands region (`header + sizeofcmds`).
-    pub fn load_commands_end(&self) -> usize {
-        self.header_size + self.sizeofcmds
+    /// The size of the header.
+    pub fn header_size(&self) -> usize {
+        if self.is_64bit {
+            32
+        } else {
+            28
+        }
     }
 
-    /// Number of bytes of `data` that must be available (and buffered) to
-    /// patch the load commands: the load commands themselves plus room for an
-    /// inserted `LC_CODE_SIGNATURE` if the binary does not have one yet.
+    /// The file offset where the load commands end.
+    pub fn load_commands_end(&self) -> usize {
+        self.header_size() + self.commands_size
+    }
+
+    /// How many bytes at the start of the file signing has to patch: the
+    /// load commands, plus room for an `LC_CODE_SIGNATURE` command when the
+    /// binary has none.
     pub fn required_prefix_len(&self) -> usize {
-        if self.codesig.is_none() {
-            self.load_commands_end() + LC_CODE_SIGNATURE_SIZE
-        } else {
-            self.load_commands_end()
+        match self.code_signature {
+            Some(_) => self.load_commands_end(),
+            None => self.load_commands_end() + LC_CODE_SIGNATURE_SIZE,
         }
     }
 }
 
-/// Parse the Mach-O header, returning `(kind, sizeofcmds)`.
+/// Parses the header and returns the kind of file and the size of its load
+/// commands, which is 0 for fat binaries.
 ///
-/// `data` must contain at least the full header.
+/// `data` must hold the whole header.
 pub(crate) fn parse_header(data: &[u8]) -> Result<(MachOKind, usize), SignError> {
     let kind = macho_kind(data).ok_or(SignError::NotMachO)?;
     match kind {
         MachOKind::Fat | MachOKind::Fat64 => Ok((kind, 0)),
-        _ => {
-            let le = kind.little_endian();
+        MachOKind::Thin32 { endian } | MachOKind::Thin64 { endian } => {
             if data.len() < kind.header_size() {
-                return Err(oob("Mach-O header"));
+                return Err(unexpected_end("Mach-O header"));
             }
-            let sizeofcmds = read_u32(data, 20, le, "sizeofcmds")? as usize;
-            if sizeofcmds > MAX_SIZEOFCMDS {
-                return Err(SignError::Malformed(format!(
-                    "sizeofcmds ({sizeofcmds}) exceeds the maximum supported size"
-                )));
+            let size = read_u32(data, 20, endian, "sizeofcmds")? as usize;
+            if size > MAX_LOAD_COMMANDS_SIZE {
+                return Err(MalformedError::LoadCommandsTooLarge { size }.into());
             }
-            Ok((kind, sizeofcmds))
+            Ok((kind, size))
         }
     }
 }
 
-/// Parse the header and load commands of a thin Mach-O binary.
+/// Parses the header and load commands of a thin binary.
 ///
-/// `data` must contain at least `header + sizeofcmds` bytes; extra bytes are
+/// `data` must hold at least the header and load commands; the rest is
 /// ignored.
 pub(crate) fn parse_load_info(data: &[u8]) -> Result<LoadInfo, SignError> {
-    let (kind, sizeofcmds) = parse_header(data)?;
-    let (is_64bit, le) = match kind {
-        MachOKind::Thin64 { little_endian } => (true, little_endian),
-        MachOKind::Thin32 { little_endian } => (false, little_endian),
-        MachOKind::Fat => {
-            return Err(SignError::Malformed(
-                "expected a thin Mach-O binary, found a fat binary".into(),
-            ))
-        }
+    let (kind, commands_size) = parse_header(data)?;
+    let (is_64bit, endian) = match kind {
+        MachOKind::Thin64 { endian } => (true, endian),
+        MachOKind::Thin32 { endian } => (false, endian),
+        MachOKind::Fat => return Err(MalformedError::UnexpectedFatBinary.into()),
         MachOKind::Fat64 => return Err(SignError::Fat64Unsupported),
     };
     let header_size = kind.header_size();
-    let ncmds = read_u32(data, 16, le, "ncmds")?;
-    let filetype = read_u32(data, 12, le, "filetype")?;
+    let command_count = read_u32(data, 16, endian, "ncmds")?;
+    let file_type = read_u32(data, 12, endian, "filetype")?;
 
-    let cmds_end = header_size + sizeofcmds;
-    if data.len() < cmds_end {
-        return Err(oob("load commands"));
+    let commands_end = header_size + commands_size;
+    if data.len() < commands_end {
+        return Err(unexpected_end("load commands"));
     }
 
     let mut info = LoadInfo {
-        little_endian: le,
+        endian,
         is_64bit,
-        header_size,
-        ncmds,
-        sizeofcmds,
-        is_executable: filetype == MH_EXECUTE,
-        codesig: None,
+        command_count,
+        commands_size,
+        is_executable: file_type == MH_EXECUTE,
+        code_signature: None,
         linkedit: None,
-        text_fileoff: 0,
-        text_filesize: 0,
+        text_file_offset: 0,
+        text_file_size: 0,
         first_section_offset: u64::MAX,
     };
 
     let mut offset = header_size;
-    for _ in 0..ncmds {
-        let cmd = read_u32(data, offset, le, "load command type")?;
-        let cmdsize = read_u32(data, offset + 4, le, "load command size")? as usize;
-        if cmdsize < 8 || offset + cmdsize > cmds_end {
-            return Err(SignError::Malformed(format!(
-                "load command at offset {offset} has invalid size {cmdsize}"
-            )));
+    for _ in 0..command_count {
+        let command = read_u32(data, offset, endian, "load command type")?;
+        let size = read_u32(data, offset + 4, endian, "load command size")? as usize;
+        if size < 8 || offset + size > commands_end {
+            return Err(MalformedError::InvalidLoadCommandSize { offset, size }.into());
         }
 
-        match cmd {
+        match command {
             LC_CODE_SIGNATURE => {
-                if cmdsize < LC_CODE_SIGNATURE_SIZE {
-                    return Err(SignError::Malformed(
-                        "LC_CODE_SIGNATURE command is too small".into(),
-                    ));
+                if size < LC_CODE_SIGNATURE_SIZE {
+                    return Err(MalformedError::CodeSignatureCommandTooSmall.into());
                 }
-                info.codesig = Some(CodeSigCmd {
-                    cmd_offset: offset,
-                    data_offset: read_u32(data, offset + 8, le, "code signature dataoff")?,
-                    data_size: read_u32(data, offset + 12, le, "code signature datasize")?,
+                info.code_signature = Some(CodeSignatureCommand {
+                    command_offset: offset,
+                    data_offset: read_u32(data, offset + 8, endian, "code signature dataoff")?,
+                    data_size: read_u32(data, offset + 12, endian, "code signature datasize")?,
                 });
             }
             LC_SEGMENT_64 | LC_SEGMENT => {
-                parse_segment(data, offset, cmdsize, cmd == LC_SEGMENT_64, le, &mut info)?;
+                parse_segment(data, offset, size, command == LC_SEGMENT_64, &mut info)?;
             }
             _ => {}
         }
 
-        offset += cmdsize;
+        offset += size;
     }
 
-    // If no section provides a lower bound for header padding, fall back to
-    // the start of the __LINKEDIT segment (load commands always precede it).
+    // Without sections, the load commands can grow up to __LINKEDIT, which
+    // always follows them.
     if info.first_section_offset == u64::MAX {
-        info.first_section_offset = info.linkedit.map(|l| l.fileoff).unwrap_or(cmds_end as u64);
+        info.first_section_offset = info
+            .linkedit
+            .map_or(commands_end as u64, |linkedit| linkedit.file_offset);
     }
 
     Ok(info)
 }
 
+/// Records the `__LINKEDIT` and `__TEXT` segments and the lowest section
+/// offset of the segment load command at `offset` in `info`.
 fn parse_segment(
     data: &[u8],
     offset: usize,
-    cmdsize: usize,
+    command_size: usize,
     is_64bit: bool,
-    le: bool,
     info: &mut LoadInfo,
 ) -> Result<(), SignError> {
-    // segment_command{,_64} layout:
-    //   cmd, cmdsize, segname[16],
-    //   vmaddr, vmsize, fileoff, filesize (u32 or u64 each),
-    //   maxprot, initprot, nsects, flags
-    let (seg_cmd_size, sect_size) = if is_64bit { (72, 80) } else { (56, 68) };
-    if cmdsize < seg_cmd_size {
-        return Err(SignError::Malformed(
-            "segment load command is too small".into(),
-        ));
+    let endian = info.endian;
+    // segment_command{,_64}: cmd, cmdsize, segname[16], vmaddr, vmsize,
+    // fileoff, filesize (u32 or u64 each), maxprot, initprot, nsects, flags.
+    let (segment_command_size, section_size) = if is_64bit { (72, 80) } else { (56, 68) };
+    if command_size < segment_command_size {
+        return Err(MalformedError::SegmentCommandTooSmall.into());
     }
-    let segname = data
+    let name = data
         .get(offset + 8..offset + 24)
-        .ok_or_else(|| oob("segment name"))?;
-    let segname = core::str::from_utf8(segname)
-        .unwrap_or("")
-        .trim_end_matches('\0');
+        .ok_or_else(|| unexpected_end("segment name"))?;
+    let name = str::from_utf8(name).unwrap_or("").trim_end_matches('\0');
 
-    let (fileoff, filesize, nsects) = if is_64bit {
+    let (file_offset, file_size, section_count) = if is_64bit {
         (
-            read_u64(data, offset + 40, le, "segment fileoff")?,
-            read_u64(data, offset + 48, le, "segment filesize")?,
-            read_u32(data, offset + 64, le, "segment nsects")?,
+            read_u64(data, offset + 40, endian, "segment fileoff")?,
+            read_u64(data, offset + 48, endian, "segment filesize")?,
+            read_u32(data, offset + 64, endian, "segment nsects")?,
         )
     } else {
         (
-            u64::from(read_u32(data, offset + 32, le, "segment fileoff")?),
-            u64::from(read_u32(data, offset + 36, le, "segment filesize")?),
-            read_u32(data, offset + 48, le, "segment nsects")?,
+            u64::from(read_u32(data, offset + 32, endian, "segment fileoff")?),
+            u64::from(read_u32(data, offset + 36, endian, "segment filesize")?),
+            read_u32(data, offset + 48, endian, "segment nsects")?,
         )
     };
 
-    match segname {
+    match name {
         "__LINKEDIT" => {
-            info.linkedit = Some(LinkeditCmd {
-                cmd_offset: offset,
-                fileoff,
-                filesize,
+            info.linkedit = Some(LinkeditCommand {
+                command_offset: offset,
+                file_offset,
+                file_size,
             });
         }
         "__TEXT" => {
-            info.text_fileoff = fileoff;
-            info.text_filesize = filesize;
+            info.text_file_offset = file_offset;
+            info.text_file_size = file_size;
         }
         _ => {}
     }
 
-    // Track the smallest non-zero section file offset to know how much
-    // padding is available after the load commands.
-    let nsects = nsects as usize;
-    if nsects
-        .checked_mul(sect_size)
-        .and_then(|s| s.checked_add(seg_cmd_size))
-        .is_none_or(|total| total > cmdsize)
+    let section_count = section_count as usize;
+    if section_count
+        .checked_mul(section_size)
+        .and_then(|size| size.checked_add(segment_command_size))
+        .is_none_or(|size| size > command_size)
     {
-        return Err(SignError::Malformed(format!(
-            "segment {segname} declares more sections than fit in its load command"
-        )));
+        return Err(MalformedError::TooManySections {
+            segment: name.to_owned(),
+        }
+        .into());
     }
-    // The section file offset lives at +48 (64-bit) / +40 (32-bit) within
-    // each section entry.
-    let sect_off_field = if is_64bit { 48 } else { 40 };
-    for i in 0..nsects {
-        let sect_offset = offset + seg_cmd_size + i * sect_size;
-        let file_offset = read_u32(data, sect_offset + sect_off_field, le, "section offset")?;
-        if file_offset > 0 {
-            info.first_section_offset = info.first_section_offset.min(u64::from(file_offset));
+    // The `offset` field of section{,_64}.
+    let section_offset_field = if is_64bit { 48 } else { 40 };
+    for index in 0..section_count {
+        let section = offset + segment_command_size + index * section_size;
+        let section_offset = read_u32(
+            data,
+            section + section_offset_field,
+            endian,
+            "section offset",
+        )?;
+        if section_offset > 0 {
+            info.first_section_offset = info.first_section_offset.min(u64::from(section_offset));
         }
     }
 
     Ok(())
 }
 
-/// Insert an `LC_CODE_SIGNATURE` load command into the zero padding after the
-/// existing load commands, updating `ncmds` and `sizeofcmds` in the header.
+/// Adds an `LC_CODE_SIGNATURE` load command in the padding after the load
+/// commands of `prefix`, and updates `ncmds` and `sizeofcmds`.
 ///
-/// Returns the offset of the inserted command.
-pub(crate) fn insert_codesig_cmd(
+/// Returns the file offset of the new command. Its `datasize` is 0; the
+/// caller sets it.
+pub(crate) fn insert_code_signature_command(
     prefix: &mut [u8],
     info: &LoadInfo,
     data_offset: u32,
 ) -> Result<usize, SignError> {
-    let le = info.little_endian;
+    let endian = info.endian;
     let insert_at = info.load_commands_end();
     let insert_end = insert_at + LC_CODE_SIGNATURE_SIZE;
 
@@ -423,24 +465,22 @@ pub(crate) fn insert_codesig_cmd(
         return Err(SignError::InsufficientHeaderPadding);
     }
     if insert_end > prefix.len() {
-        return Err(SignError::Malformed(
-            "load command area extends past the end of the binary".into(),
-        ));
+        return Err(MalformedError::LoadCommandsPastEnd.into());
     }
 
-    write_u32(prefix, insert_at, LC_CODE_SIGNATURE, le)?;
-    write_u32(prefix, insert_at + 4, LC_CODE_SIGNATURE_SIZE as u32, le)?;
-    write_u32(prefix, insert_at + 8, data_offset, le)?;
-    // datasize is patched later, together with the pre-existing command case.
-    write_u32(prefix, insert_at + 12, 0, le)?;
+    write_u32(prefix, insert_at, LC_CODE_SIGNATURE, endian)?;
+    write_u32(prefix, insert_at + 4, LC_CODE_SIGNATURE_SIZE as u32, endian)?;
+    write_u32(prefix, insert_at + 8, data_offset, endian)?;
+    write_u32(prefix, insert_at + 12, 0, endian)?;
 
-    // ncmds is at offset 16, sizeofcmds at offset 20 for both 32/64-bit.
-    write_u32(prefix, 16, info.ncmds + 1, le)?;
+    // `ncmds` and `sizeofcmds` are at the same offsets in 32- and 64-bit
+    // headers.
+    write_u32(prefix, 16, info.command_count + 1, endian)?;
     write_u32(
         prefix,
         20,
-        (info.sizeofcmds + LC_CODE_SIGNATURE_SIZE) as u32,
-        le,
+        (info.commands_size + LC_CODE_SIGNATURE_SIZE) as u32,
+        endian,
     )?;
 
     Ok(insert_at)
@@ -455,19 +495,19 @@ mod tests {
         assert_eq!(
             macho_kind(&[0xcf, 0xfa, 0xed, 0xfe]),
             Some(MachOKind::Thin64 {
-                little_endian: true
+                endian: Endian::Little
             })
         );
         assert_eq!(
             macho_kind(&[0xfe, 0xed, 0xfa, 0xcf]),
             Some(MachOKind::Thin64 {
-                little_endian: false
+                endian: Endian::Big
             })
         );
         assert_eq!(
             macho_kind(&[0xce, 0xfa, 0xed, 0xfe]),
             Some(MachOKind::Thin32 {
-                little_endian: true
+                endian: Endian::Little
             })
         );
         assert_eq!(macho_kind(&[0xca, 0xfe, 0xba, 0xbe]), Some(MachOKind::Fat));
@@ -482,11 +522,11 @@ mod tests {
 
     #[test]
     fn truncated_input_does_not_panic() {
-        // Valid magic but nothing else.
+        // A magic and nothing else.
         let data = [0xcf, 0xfa, 0xed, 0xfe];
         assert!(parse_load_info(&data).is_err());
 
-        // Header claims load commands that are not there.
+        // A header that declares load commands that are not there.
         let mut data = vec![0u8; 32];
         data[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
         data[16..20].copy_from_slice(&5u32.to_le_bytes()); // ncmds
@@ -496,15 +536,20 @@ mod tests {
 
     #[test]
     fn zero_sized_load_command_is_rejected() {
-        // A load command with cmdsize == 0 must not hang or panic.
+        // The first load command has `cmdsize` 0, which must not loop or
+        // panic.
         let mut data = vec![0u8; 64];
         data[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
         data[16..20].copy_from_slice(&2u32.to_le_bytes()); // ncmds
         data[20..24].copy_from_slice(&32u32.to_le_bytes()); // sizeofcmds
-                                                            // first command: cmd = 0, cmdsize = 0
         assert!(matches!(
             parse_load_info(&data),
-            Err(SignError::Malformed(_))
+            Err(SignError::Malformed(
+                MalformedError::InvalidLoadCommandSize {
+                    offset: 32,
+                    size: 0
+                }
+            ))
         ));
     }
 }
