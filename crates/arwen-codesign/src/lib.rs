@@ -12,6 +12,10 @@
 //!   (universal) binaries.
 //! * [`adhoc_sign_file`] — sign a file in place (atomic replace, permissions
 //!   preserved). Thin binaries are processed in a single streaming pass.
+//! * [`adhoc_sign_in_place`] — re-sign an already signed binary through any
+//!   [`Read`](std::io::Read) + [`Write`](std::io::Write) +
+//!   [`Seek`](std::io::Seek), writing only the blocks whose contents change.
+//!   Unchanged blocks of a reflinked (copy-on-write) file stay shared.
 //! * [`StreamingSigner`] — a [`std::io::Write`] adapter that signs a thin
 //!   binary while it is being written, enabling single-pass
 //!   "transform + sign" pipelines: bytes in, signed bytes out, no second
@@ -24,10 +28,11 @@
 //! # Example
 //!
 //! ```no_run
-//! use arwen_codesign::{adhoc_sign_file, AdhocSignOptions, Entitlements};
+//! use arwen_codesign::{adhoc_sign_file, AdhocSignOptions, Entitlements, Identifier};
 //!
-//! // Equivalent to `codesign --force --sign - --preserve-metadata=entitlements`:
-//! let options = AdhocSignOptions::new("libfoo.dylib")
+//! // Equivalent to
+//! // `codesign --force --sign - --preserve-metadata=identifier,entitlements`:
+//! let options = AdhocSignOptions::new(Identifier::Preserve { fallback: "libfoo.dylib" })
 //!     .with_entitlements(Entitlements::Preserve);
 //! adhoc_sign_file(std::path::Path::new("libfoo.dylib"), &options)?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
@@ -77,10 +82,10 @@ mod macho;
 mod sign;
 mod verify;
 
-pub use blob::{extract_entitlements, is_linker_signed};
+pub use blob::{extract_entitlements, extract_identifier, is_linker_signed};
 pub use error::SignError;
 pub use macho::{macho_kind, MachOKind};
-pub use sign::{adhoc_sign, adhoc_sign_file, StreamingSigner};
+pub use sign::{adhoc_sign, adhoc_sign_file, adhoc_sign_in_place, StreamingSigner};
 pub use verify::{verify, SignatureInfo};
 
 /// Code signature magic numbers and constants.
@@ -144,23 +149,51 @@ pub enum Entitlements<'a> {
     Custom(&'a [u8]),
 }
 
+/// Which identifier to embed in the signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Identifier<'a> {
+    /// Embed this identifier. Apple's `codesign` derives it from the file
+    /// name when signing with `-`; passing the file name is a good default.
+    Custom(&'a str),
+    /// Keep the identifier of the binary's existing signature (the
+    /// equivalent of `codesign --preserve-metadata=identifier`). `fallback`
+    /// is embedded when the binary has no signature to take it from.
+    ///
+    /// Not supported by [`StreamingSigner`]; read the identifier up front
+    /// with [`extract_identifier`] and pass [`Identifier::Custom`] instead.
+    Preserve {
+        /// The identifier for binaries without an existing signature.
+        fallback: &'a str,
+    },
+}
+
+impl<'a> From<&'a str> for Identifier<'a> {
+    fn from(identifier: &'a str) -> Self {
+        Identifier::Custom(identifier)
+    }
+}
+
+impl<'a> From<&'a String> for Identifier<'a> {
+    fn from(identifier: &'a String) -> Self {
+        Identifier::Custom(identifier)
+    }
+}
+
 /// Options for ad-hoc code signing.
 ///
 /// # Example
 ///
 /// ```
-/// use arwen_codesign::{AdhocSignOptions, Entitlements};
+/// use arwen_codesign::{AdhocSignOptions, Entitlements, Identifier};
 ///
-/// let options = AdhocSignOptions::new("com.example.myapp")
+/// let options = AdhocSignOptions::new(Identifier::Preserve { fallback: "com.example.myapp" })
 ///     .with_hardened_runtime()
 ///     .with_entitlements(Entitlements::Preserve);
 /// ```
 #[derive(Debug, Clone)]
 pub struct AdhocSignOptions<'a> {
-    /// The identifier to embed in the signature. Apple's `codesign` derives
-    /// this from the file name when signing with `-`; passing the file name
-    /// is a good default.
-    pub identifier: &'a str,
+    /// The identifier to embed in the signature.
+    pub identifier: Identifier<'a>,
     /// Enable hardened runtime (equivalent to `codesign --options runtime`).
     pub hardened_runtime: bool,
     /// How to handle entitlements.
@@ -173,10 +206,10 @@ pub struct AdhocSignOptions<'a> {
 
 impl<'a> AdhocSignOptions<'a> {
     /// Create new options with just an identifier (no hardened runtime, no
-    /// entitlements).
-    pub fn new(identifier: &'a str) -> Self {
+    /// entitlements). A `&str` is embedded as [`Identifier::Custom`].
+    pub fn new(identifier: impl Into<Identifier<'a>>) -> Self {
         Self {
-            identifier,
+            identifier: identifier.into(),
             hardened_runtime: false,
             entitlements: Entitlements::None,
             linker_signed: false,
@@ -209,7 +242,7 @@ mod tests {
     #[test]
     fn options_builder() {
         let options = AdhocSignOptions::new("com.example.test");
-        assert_eq!(options.identifier, "com.example.test");
+        assert_eq!(options.identifier, Identifier::Custom("com.example.test"));
         assert!(!options.hardened_runtime);
         assert!(!options.linker_signed);
 

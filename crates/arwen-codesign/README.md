@@ -14,8 +14,12 @@ This crate was originally part of [goblin-ext](https://github.com/wolfv/goblin-e
   times faster than spawning `/usr/bin/codesign`)
 - **Signature verification** (`verify`): re-check every page hash and
   structural invariant on any host platform, no macOS required
-- Entitlements preservation (`--preserve-metadata=entitlements`) or custom
-  injection
+- **In-place re-signing** (`adhoc_sign_in_place`): replace an existing
+  signature through any `Read + Write + Seek`, writing only the 4 KiB blocks
+  whose contents change, so a reflinked (copy-on-write) file keeps sharing
+  every other block with its source
+- Identifier and entitlements preservation
+  (`--preserve-metadata=identifier,entitlements`) or custom values
 - Hardened runtime (`CS_RUNTIME`) and linker-signed (`CS_LINKER_SIGNED`) flags
 - Signing unsigned binaries (inserts `LC_CODE_SIGNATURE` into header padding)
 - Atomic in-place file signing that preserves file permissions
@@ -54,6 +58,27 @@ use std::path::Path;
 let options = AdhocSignOptions::new("com.example.myapp")
     .with_entitlements(Entitlements::Preserve);
 adhoc_sign_file(Path::new("/path/to/binary"), &options)?;
+```
+
+### In-place re-signing (only changed blocks are written)
+
+```rust,ignore
+use arwen_codesign::{adhoc_sign_in_place, AdhocSignOptions, Entitlements, Identifier};
+
+// Equivalent to
+// `codesign --force --sign - --preserve-metadata=identifier,entitlements`.
+let options = AdhocSignOptions::new(Identifier::Preserve { fallback: "my_binary" })
+    .with_entitlements(Entitlements::Preserve);
+let mut file = std::fs::OpenOptions::new().read(true).write(true).open("my_binary")?;
+match adhoc_sign_in_place(&mut file, &options) {
+    Ok(()) => {}
+    // Unsigned or fat binaries, or a signature that outgrew its allocation,
+    // need the file layout to change.
+    Err(SignError::InPlaceUnsupported(_) | SignError::SignatureDoesNotFit { .. }) => {
+        adhoc_sign_file(Path::new("my_binary"), &options)?
+    }
+    Err(err) => return Err(err.into()),
+}
 ```
 
 ### Single-pass transform + sign pipelines

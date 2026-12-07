@@ -11,10 +11,16 @@ use crate::constants::CS_PAGE_SIZE;
 use crate::error::SignError;
 use crate::layout::{Layout, HASH_SIZE};
 use crate::macho::{self, LoadInfo, MachOKind};
-use crate::{AdhocSignOptions, Entitlements};
+use crate::{AdhocSignOptions, Entitlements, Identifier};
 
-/// I/O buffer size used by [`adhoc_sign_file`].
+/// I/O buffer size used by [`adhoc_sign_file`] and [`adhoc_sign_in_place`].
+/// A multiple of [`CS_PAGE_SIZE`], so every full buffer holds whole pages.
 const FILE_BUFFER_SIZE: usize = 256 * 1024;
+
+/// The granularity at which [`adhoc_sign_in_place`] compares and writes data:
+/// the block size of APFS and the common default of btrfs and XFS, so an
+/// unchanged block is never written and stays shared with its clones.
+const IN_PLACE_BLOCK_SIZE: u64 = 4096;
 
 /// Sanity cap for reading an existing signature blob when preserving
 /// entitlements. Real signatures are at most a few MiB.
@@ -33,6 +39,8 @@ pub(crate) struct Prepared {
 /// signature, and compute the signature layout.
 ///
 /// `prefix` must be at least [`LoadInfo::required_prefix_len`] bytes long.
+/// With `allocated_size`, the signature region gets exactly that size instead
+/// of the computed one.
 pub(crate) fn prepare(
     prefix: &mut [u8],
     info: &LoadInfo,
@@ -40,6 +48,7 @@ pub(crate) fn prepare(
     hardened_runtime: bool,
     linker_signed: bool,
     entitlements: Option<Vec<u8>>,
+    allocated_size: Option<usize>,
 ) -> Result<Prepared, SignError> {
     let le = info.little_endian;
     let linkedit = info.linkedit.ok_or(SignError::MissingLinkedit)?;
@@ -74,7 +83,7 @@ pub(crate) fn prepare(
         ));
     }
 
-    let layout = Layout::compute(
+    let mut layout = Layout::compute(
         info,
         code_limit,
         identifier,
@@ -82,6 +91,9 @@ pub(crate) fn prepare(
         linker_signed,
         entitlements,
     )?;
+    if let Some(allocated_size) = allocated_size {
+        layout = layout.with_allocated_size(allocated_size)?;
+    }
 
     // Patch LC_CODE_SIGNATURE dataoff/datasize.
     macho::write_u32(prefix, cmd_offset + 8, code_limit as u32, le)?;
@@ -142,11 +154,12 @@ enum State {
 ///
 /// * Fat (universal) binaries are rejected with
 ///   [`SignError::FatBinaryNotStreamable`]; use [`adhoc_sign`] for those.
-/// * [`Entitlements::Preserve`] is rejected with
-///   [`SignError::CannotPreserveWhenStreaming`] because the existing
-///   entitlements live at the end of the input. Extract them up front with
-///   [`extract_entitlements`](crate::extract_entitlements) and pass them as
-///   [`Entitlements::Custom`].
+/// * [`Entitlements::Preserve`] and [`Identifier::Preserve`] are rejected
+///   with [`SignError::CannotPreserveWhenStreaming`] because the existing
+///   signature lives at the end of the input. Extract them up front with
+///   [`extract_entitlements`](crate::extract_entitlements) and
+///   [`extract_identifier`](crate::extract_identifier) and pass them as
+///   [`Entitlements::Custom`] and [`Identifier::Custom`].
 ///
 /// # Example
 ///
@@ -181,9 +194,13 @@ impl<W: Write> StreamingSigner<W> {
             Entitlements::Custom(data) => Some(data.to_vec()),
             Entitlements::Preserve => return Err(SignError::CannotPreserveWhenStreaming),
         };
+        let identifier = match options.identifier {
+            Identifier::Custom(identifier) => identifier.to_owned(),
+            Identifier::Preserve { .. } => return Err(SignError::CannotPreserveWhenStreaming),
+        };
         Ok(StreamingSigner {
             inner,
-            identifier: options.identifier.to_owned(),
+            identifier,
             hardened_runtime: options.hardened_runtime,
             linker_signed: options.linker_signed,
             entitlements,
@@ -239,6 +256,7 @@ impl<W: Write> StreamingSigner<W> {
             self.hardened_runtime,
             self.linker_signed,
             self.entitlements.take(),
+            None,
         )?;
         let capacity = prepared.layout.n_code_slots * HASH_SIZE;
         self.state = State::Streaming {
@@ -394,14 +412,36 @@ fn hash_pages(data: &[u8]) -> Vec<u8> {
     }
 }
 
-/// Sign a thin Mach-O binary in memory.
-fn sign_thin(mut data: Vec<u8>, options: &AdhocSignOptions<'_>) -> Result<Vec<u8>, SignError> {
-    // Resolve entitlements while the old signature is still present.
-    let entitlements = match &options.entitlements {
+/// The identifier to embed, taken from the existing `signature` for
+/// [`Identifier::Preserve`].
+fn resolve_identifier(identifier: Identifier<'_>, signature: Option<&[u8]>) -> String {
+    match identifier {
+        Identifier::Custom(identifier) => identifier.to_owned(),
+        Identifier::Preserve { fallback } => signature
+            .and_then(blob::identifier_from_superblob)
+            .unwrap_or_else(|| fallback.to_owned()),
+    }
+}
+
+/// The entitlements to embed, taken from the existing `signature` for
+/// [`Entitlements::Preserve`].
+fn resolve_entitlements(
+    entitlements: &Entitlements<'_>,
+    signature: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    match entitlements {
         Entitlements::None => None,
         Entitlements::Custom(custom) => Some(custom.to_vec()),
-        Entitlements::Preserve => blob::extract_entitlements(&data),
-    };
+        Entitlements::Preserve => signature.and_then(blob::entitlements_from_superblob),
+    }
+}
+
+/// Sign a thin Mach-O binary in memory.
+fn sign_thin(mut data: Vec<u8>, options: &AdhocSignOptions<'_>) -> Result<Vec<u8>, SignError> {
+    // Resolve the preserved metadata while the old signature is still present.
+    let signature = blob::signature_of(&data);
+    let identifier = resolve_identifier(options.identifier, signature);
+    let entitlements = resolve_entitlements(&options.entitlements, signature);
 
     let info = macho::parse_load_info(&data)?;
     let required = info.required_prefix_len();
@@ -413,10 +453,11 @@ fn sign_thin(mut data: Vec<u8>, options: &AdhocSignOptions<'_>) -> Result<Vec<u8
     let prepared = prepare(
         &mut data[..required],
         &info,
-        options.identifier,
+        &identifier,
         options.hardened_runtime,
         options.linker_signed,
         entitlements,
+        None,
     )?;
     if (data.len() as u64) < prepared.min_input {
         return Err(SignError::TruncatedInput {
@@ -554,20 +595,27 @@ pub fn adhoc_sign(data: Vec<u8>, options: &AdhocSignOptions<'_>) -> Result<Vec<u
     }
 }
 
-/// Read the existing entitlements of the (thin Mach-O) file, if any.
-fn extract_entitlements_from_file(
+/// Read into `buf` until it is full or the input ends; returns the number of
+/// bytes read.
+fn read_up_to(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut read = 0;
+    while read < buf.len() {
+        match reader.read(&mut buf[read..])? {
+            0 => break,
+            n => read += n,
+        }
+    }
+    Ok(read)
+}
+
+/// Read the existing signature SuperBlob of the (thin Mach-O) file, if any.
+fn read_signature_from_file(
     file: &mut std::fs::File,
     file_len: u64,
 ) -> Result<Option<Vec<u8>>, SignError> {
     let mut header = [0u8; 32];
     file.seek(SeekFrom::Start(0))?;
-    let mut read = 0;
-    while read < header.len() {
-        match file.read(&mut header[read..])? {
-            0 => break,
-            n => read += n,
-        }
-    }
+    let read = read_up_to(file, &mut header)?;
     let header = &header[..read];
 
     let Some(kind) = macho::macho_kind(header) else {
@@ -603,7 +651,7 @@ fn extract_entitlements_from_file(
     let mut sig = vec![0u8; codesig.data_size as usize];
     file.seek(SeekFrom::Start(u64::from(codesig.data_offset)))?;
     file.read_exact(&mut sig)?;
-    Ok(blob::entitlements_from_superblob(&sig))
+    Ok(Some(sig))
 }
 
 /// Ad-hoc sign a Mach-O binary file, replacing it atomically.
@@ -628,13 +676,7 @@ pub fn adhoc_sign_file(path: &Path, options: &AdhocSignOptions<'_>) -> Result<()
     let metadata = file.metadata()?;
 
     let mut magic = [0u8; 4];
-    let mut read = 0;
-    while read < magic.len() {
-        match file.read(&mut magic[read..])? {
-            0 => break,
-            n => read += n,
-        }
-    }
+    let read = read_up_to(&mut file, &mut magic)?;
     let kind = macho::macho_kind(&magic[..read]).ok_or(SignError::NotMachO)?;
 
     let parent = path
@@ -653,22 +695,22 @@ pub fn adhoc_sign_file(path: &Path, options: &AdhocSignOptions<'_>) -> Result<()
             temp.as_file_mut().write_all(&signed)?;
         }
         MachOKind::Thin32 { .. } | MachOKind::Thin64 { .. } => {
-            // Resolve `Entitlements::Preserve` up front; the streaming
-            // signer cannot seek back to the old signature.
-            let preserved;
-            let entitlements = match &options.entitlements {
-                Entitlements::None => Entitlements::None,
-                Entitlements::Custom(custom) => Entitlements::Custom(custom),
-                Entitlements::Preserve => {
-                    preserved = extract_entitlements_from_file(&mut file, metadata.len())?;
-                    match &preserved {
-                        Some(entitlements) => Entitlements::Custom(entitlements),
-                        None => Entitlements::None,
-                    }
+            // Resolve the `Preserve` options up front; the streaming signer
+            // cannot seek back to the old signature.
+            let signature = match (options.identifier, &options.entitlements) {
+                (Identifier::Preserve { .. }, _) | (_, Entitlements::Preserve) => {
+                    read_signature_from_file(&mut file, metadata.len())?
                 }
+                _ => None,
+            };
+            let identifier = resolve_identifier(options.identifier, signature.as_deref());
+            let preserved = resolve_entitlements(&options.entitlements, signature.as_deref());
+            let entitlements = match &preserved {
+                Some(entitlements) => Entitlements::Custom(entitlements),
+                None => Entitlements::None,
             };
             let resolved_options = AdhocSignOptions {
-                identifier: options.identifier,
+                identifier: Identifier::Custom(&identifier),
                 hardened_runtime: options.hardened_runtime,
                 linker_signed: options.linker_signed,
                 entitlements,
@@ -687,5 +729,167 @@ pub fn adhoc_sign_file(path: &Path, options: &AdhocSignOptions<'_>) -> Result<()
     // permissions (notably the executable bit) before the atomic rename.
     temp.as_file().set_permissions(metadata.permissions())?;
     temp.persist(path).map_err(|err| SignError::Io(err.error))?;
+    Ok(())
+}
+
+/// Ad-hoc re-sign an already signed thin Mach-O binary in place, writing only
+/// the blocks whose contents change.
+///
+/// The new signature replaces the existing one in its existing allocation,
+/// so the file length and layout stay the same. Every code page is read and
+/// hashed, and the header and signature are compared with what is already
+/// there in 4 KiB blocks: only blocks that differ are written. When `file`
+/// is a reflink (copy-on-write clone) of another file, every block that is
+/// not written stays shared with it. Patching a few bytes of a binary and
+/// re-signing it this way typically writes one block of page hashes.
+///
+/// `file` can be anything readable, writable and seekable: a
+/// [`File`](std::fs::File), or a [`Cursor`](std::io::Cursor) over a buffer
+/// or a writable memory map. It does its own buffering, so do not wrap it
+/// in a `BufReader` or `BufWriter`.
+///
+/// Nothing is written unless signing succeeds. It fails, leaving `file`
+/// untouched, when the layout would have to change; use [`adhoc_sign_file`]
+/// or [`adhoc_sign`] for those binaries:
+///
+/// * [`SignError::InPlaceUnsupported`] for fat binaries, unsigned binaries,
+///   and signatures that do not end at the end of the file;
+/// * [`SignError::SignatureDoesNotFit`] when the new signature is larger
+///   than the existing allocation, such as when the identifier or
+///   entitlements grow, or the existing signature is a linker signature
+///   without spare room. With [`Identifier::Preserve`] and
+///   [`Entitlements::Preserve`], a signature made by `codesign --sign -` or
+///   this crate always fits.
+///
+/// # Example
+///
+/// ```no_run
+/// use arwen_codesign::{adhoc_sign_in_place, AdhocSignOptions, Entitlements, Identifier};
+///
+/// let mut file = std::fs::OpenOptions::new()
+///     .read(true)
+///     .write(true)
+///     .open("libfoo.dylib")?;
+/// let options = AdhocSignOptions::new(Identifier::Preserve { fallback: "libfoo.dylib" })
+///     .with_entitlements(Entitlements::Preserve);
+/// adhoc_sign_in_place(&mut file, &options)?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn adhoc_sign_in_place<F: Read + Write + Seek>(
+    file: &mut F,
+    options: &AdhocSignOptions<'_>,
+) -> Result<(), SignError> {
+    let file_len = file.seek(SeekFrom::End(0))?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut header = [0u8; 32];
+    let read = read_up_to(file, &mut header)?;
+    let kind = macho::macho_kind(&header[..read]).ok_or(SignError::NotMachO)?;
+    match kind {
+        MachOKind::Fat => {
+            return Err(SignError::InPlaceUnsupported(
+                "fat (universal) binaries are not supported",
+            ))
+        }
+        MachOKind::Fat64 => return Err(SignError::Fat64Unsupported),
+        MachOKind::Thin32 { .. } | MachOKind::Thin64 { .. } => {}
+    }
+    if read < kind.header_size() {
+        return Err(SignError::TruncatedInput {
+            expected: kind.header_size() as u64,
+            got: read as u64,
+        });
+    }
+    let (_, sizeofcmds) = macho::parse_header(&header[..read])?;
+    let prefix_len = kind.header_size() + sizeofcmds;
+    if prefix_len as u64 > file_len {
+        return Err(SignError::TruncatedInput {
+            expected: prefix_len as u64,
+            got: file_len,
+        });
+    }
+    let mut old_prefix = vec![0u8; prefix_len];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut old_prefix)?;
+    let info = macho::parse_load_info(&old_prefix)?;
+
+    let codesig = info.codesig.ok_or(SignError::InPlaceUnsupported(
+        "the binary has no code signature to replace",
+    ))?;
+    if u64::from(codesig.data_offset) + u64::from(codesig.data_size) != file_len {
+        return Err(SignError::InPlaceUnsupported(
+            "the code signature does not end at the end of the file",
+        ));
+    }
+    if codesig.data_size > MAX_EXISTING_SIGNATURE_SIZE {
+        return Err(SignError::Malformed(format!(
+            "the existing code signature is {} bytes",
+            codesig.data_size
+        )));
+    }
+    let mut old_signature = vec![0u8; codesig.data_size as usize];
+    file.seek(SeekFrom::Start(u64::from(codesig.data_offset)))?;
+    file.read_exact(&mut old_signature)?;
+
+    let identifier = resolve_identifier(options.identifier, Some(&old_signature));
+    let entitlements = resolve_entitlements(&options.entitlements, Some(&old_signature));
+    let mut prefix = old_prefix.clone();
+    let layout = prepare(
+        &mut prefix,
+        &info,
+        &identifier,
+        options.hardened_runtime,
+        options.linker_signed,
+        entitlements,
+        Some(old_signature.len()),
+    )?
+    .layout;
+
+    // Hash the code pages as they will be after the header is updated.
+    let mut page_hashes = Vec::with_capacity(layout.n_code_slots * HASH_SIZE);
+    let mut buf = vec![0u8; FILE_BUFFER_SIZE];
+    let mut position = 0u64;
+    file.seek(SeekFrom::Start(0))?;
+    while position < layout.code_limit {
+        let len = usize::try_from(layout.code_limit - position)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let chunk = &mut buf[..len];
+        file.read_exact(chunk)?;
+        let start = usize::try_from(position).unwrap_or(usize::MAX);
+        if start < prefix.len() {
+            let end = prefix.len().min(start + len);
+            chunk[..end - start].copy_from_slice(&prefix[start..end]);
+        }
+        page_hashes.extend_from_slice(&hash_pages(chunk));
+        position += len as u64;
+    }
+    let signature = layout.build_blob(&page_hashes)?;
+
+    write_changed_blocks(file, 0, &old_prefix, &prefix)?;
+    write_changed_blocks(file, layout.code_limit, &old_signature, &signature)?;
+    Ok(())
+}
+
+/// Write the [`IN_PLACE_BLOCK_SIZE`] blocks of `new`, which is placed at
+/// `offset`, that differ from `old`, the data currently there.
+fn write_changed_blocks(
+    file: &mut (impl Write + Seek),
+    offset: u64,
+    old: &[u8],
+    new: &[u8],
+) -> io::Result<()> {
+    debug_assert_eq!(old.len(), new.len());
+    let mut start = 0;
+    while start < new.len() {
+        let block_offset = (offset + start as u64) % IN_PLACE_BLOCK_SIZE;
+        let end = new
+            .len()
+            .min(start + (IN_PLACE_BLOCK_SIZE - block_offset) as usize);
+        if old[start..end] != new[start..end] {
+            file.seek(SeekFrom::Start(offset + start as u64))?;
+            file.write_all(&new[start..end])?;
+        }
+        start = end;
+    }
     Ok(())
 }

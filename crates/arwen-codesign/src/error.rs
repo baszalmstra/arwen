@@ -31,15 +31,35 @@ pub enum SignError {
     #[error("fat (universal) Mach-O binaries with 64-bit fat headers are not supported")]
     Fat64Unsupported,
 
-    /// [`crate::Entitlements::Preserve`] requires random access to the
-    /// existing signature which a streaming signer does not have. Extract the
-    /// entitlements up front with [`crate::extract_entitlements`] and pass
-    /// them as [`crate::Entitlements::Custom`].
+    /// [`crate::Entitlements::Preserve`] and [`crate::Identifier::Preserve`]
+    /// require random access to the existing signature which a streaming
+    /// signer does not have. Extract them up front with
+    /// [`crate::extract_entitlements`] and [`crate::extract_identifier`] and
+    /// pass [`crate::Entitlements::Custom`] and [`crate::Identifier::Custom`].
     #[error(
-        "`Entitlements::Preserve` is not supported by the streaming signer; extract the \
-         entitlements up front with `extract_entitlements` and pass `Entitlements::Custom`"
+        "`Preserve` options are not supported by the streaming signer; extract the \
+         entitlements and identifier up front with `extract_entitlements` and \
+         `extract_identifier` and pass `Custom` options"
     )]
     CannotPreserveWhenStreaming,
+
+    /// [`crate::adhoc_sign_in_place`] only replaces an existing signature at
+    /// the end of a thin binary; anything else changes the file layout. Use
+    /// [`crate::adhoc_sign_file`] or [`crate::adhoc_sign`] instead.
+    #[error("cannot sign in place: {0}")]
+    InPlaceUnsupported(&'static str),
+
+    /// The new signature is larger than the space the existing signature
+    /// allocated, so [`crate::adhoc_sign_in_place`] cannot write it without
+    /// growing the file. Use [`crate::adhoc_sign_file`] or
+    /// [`crate::adhoc_sign`] instead.
+    #[error("the new signature needs {needed} bytes but only {available} bytes are allocated")]
+    SignatureDoesNotFit {
+        /// The size of the new signature.
+        needed: usize,
+        /// The size of the existing signature allocation.
+        available: usize,
+    },
 
     /// The binary has no `__LINKEDIT` segment, which is required to hold the
     /// code signature.

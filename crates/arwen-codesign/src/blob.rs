@@ -59,6 +59,17 @@ pub(crate) fn entitlements_from_superblob(sig: &[u8]) -> Option<Vec<u8>> {
     Some(blob[8..].to_vec())
 }
 
+/// Extract the identifier from the CodeDirectory of a signature SuperBlob.
+pub(crate) fn identifier_from_superblob(sig: &[u8]) -> Option<String> {
+    let (magic, blob) = find_blob(sig, CSSLOT_CODEDIRECTORY)?;
+    if magic != CSMAGIC_CODEDIRECTORY {
+        return None;
+    }
+    let ident = blob.get(be_u32(blob, 20)? as usize..)?;
+    let len = ident.iter().position(|&byte| byte == 0)?;
+    String::from_utf8(ident[..len].to_vec()).ok()
+}
+
 /// Check whether the CodeDirectory of a signature SuperBlob has the
 /// `CS_LINKER_SIGNED` flag.
 pub(crate) fn linker_signed_from_superblob(sig: &[u8]) -> bool {
@@ -98,6 +109,18 @@ pub(crate) fn signature_of(data: &[u8]) -> Option<&[u8]> {
 /// [`crate::Entitlements::Custom`].
 pub fn extract_entitlements(data: &[u8]) -> Option<Vec<u8>> {
     entitlements_from_superblob(signature_of(data)?)
+}
+
+/// Extract the identifier embedded in the code signature of a thin Mach-O
+/// binary.
+///
+/// Returns `None` if the binary is not a thin Mach-O binary or is not
+/// signed. This is the building block for implementing
+/// `codesign --preserve-metadata=identifier` with the [`crate::StreamingSigner`]:
+/// extract it from the original binary and pass it to the signer as
+/// [`crate::Identifier::Custom`].
+pub fn extract_identifier(data: &[u8]) -> Option<String> {
+    identifier_from_superblob(signature_of(data)?)
 }
 
 /// Check whether a thin Mach-O binary carries a linker-generated ad-hoc

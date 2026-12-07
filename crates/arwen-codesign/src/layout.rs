@@ -133,6 +133,22 @@ impl Layout {
         })
     }
 
+    /// Use an allocation of exactly `allocated_size` bytes for the signature
+    /// region instead of the computed one, so an existing signature region
+    /// can be reused without changing the file length.
+    pub fn with_allocated_size(self, allocated_size: usize) -> Result<Layout, SignError> {
+        if allocated_size < self.blob_size {
+            return Err(SignError::SignatureDoesNotFit {
+                needed: self.blob_size,
+                available: allocated_size,
+            });
+        }
+        Ok(Layout {
+            allocated_size,
+            ..self
+        })
+    }
+
     /// Number of blobs in the SuperBlob.
     fn blob_count(&self) -> usize {
         if self.entitlements.is_some() {

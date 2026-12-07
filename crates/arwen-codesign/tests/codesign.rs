@@ -6,13 +6,14 @@
 //! function is validated against those, and the signers are then validated
 //! against [`verify`]. All of this runs on any host platform.
 
-use std::io::Write;
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use arwen_codesign::constants::{CS_ADHOC, CS_LINKER_SIGNED, CS_RUNTIME};
 use arwen_codesign::{
-    adhoc_sign, adhoc_sign_file, extract_entitlements, is_linker_signed, verify, AdhocSignOptions,
-    Entitlements, SignError, StreamingSigner,
+    adhoc_sign, adhoc_sign_file, adhoc_sign_in_place, extract_entitlements, extract_identifier,
+    is_linker_signed, verify, AdhocSignOptions, Entitlements, Identifier, SignError,
+    StreamingSigner,
 };
 use rstest::rstest;
 
@@ -285,6 +286,42 @@ fn preserve_entitlements_keeps_existing_ones() {
     );
 }
 
+/// `codesign` may derive an identifier that differs from the file name, such
+/// as patchelf's hash-suffixed one; `Preserve` keeps whatever is there.
+#[rstest]
+#[case::patchelf("conda-repackaged/patchelf")]
+#[case::python("conda-repackaged/python3.13")]
+#[case::fat("test_exe_fat")]
+fn preserve_identifier_keeps_existing_one(#[case] name: &str) {
+    let original = fixture(name);
+    let identifiers: Vec<_> = verify(&original)
+        .unwrap()
+        .into_iter()
+        .map(|info| info.identifier)
+        .collect();
+    let options = AdhocSignOptions::new(Identifier::Preserve {
+        fallback: "fallback",
+    });
+    let signed = adhoc_sign(original, &options).unwrap();
+    let signed_identifiers: Vec<_> = verify(&signed)
+        .unwrap()
+        .into_iter()
+        .map(|info| info.identifier)
+        .collect();
+    assert_eq!(signed_identifiers, identifiers);
+}
+
+#[test]
+fn preserve_identifier_on_unsigned_binary_uses_fallback() {
+    let data = fixture("test_exe_unsigned");
+    assert_eq!(extract_identifier(&data), None);
+    let options = AdhocSignOptions::new(Identifier::Preserve {
+        fallback: "fallback",
+    });
+    let signed = adhoc_sign(data, &options).unwrap();
+    assert_eq!(extract_identifier(&signed).as_deref(), Some("fallback"));
+}
+
 #[test]
 fn preserve_entitlements_on_binary_without_them_is_none() {
     let signed = adhoc_sign(
@@ -370,12 +407,16 @@ fn streaming_with_custom_entitlements_matches_in_memory() {
 }
 
 #[test]
-fn streaming_rejects_preserve_entitlements() {
-    let options = AdhocSignOptions::new("test").with_entitlements(Entitlements::Preserve);
-    assert!(matches!(
-        StreamingSigner::new(Vec::new(), &options),
-        Err(SignError::CannotPreserveWhenStreaming)
-    ));
+fn streaming_rejects_preserve_options() {
+    let preserve_entitlements =
+        AdhocSignOptions::new("test").with_entitlements(Entitlements::Preserve);
+    let preserve_identifier = AdhocSignOptions::new(Identifier::Preserve { fallback: "test" });
+    for options in [preserve_entitlements, preserve_identifier] {
+        assert!(matches!(
+            StreamingSigner::new(Vec::new(), &options),
+            Err(SignError::CannotPreserveWhenStreaming)
+        ));
+    }
 }
 
 #[test]
@@ -415,7 +456,10 @@ fn streaming_rejects_truncated_input() {
 #[case::python("conda-repackaged/python3.13")]
 fn sign_file_matches_in_memory(#[case] name: &str) {
     let data = fixture(name);
-    let options = AdhocSignOptions::new("file.test").with_entitlements(Entitlements::Preserve);
+    let options = AdhocSignOptions::new(Identifier::Preserve {
+        fallback: "file.test",
+    })
+    .with_entitlements(Entitlements::Preserve);
     let in_memory = adhoc_sign(data.clone(), &options).unwrap();
 
     let dir = tempfile::tempdir().unwrap();
@@ -455,6 +499,192 @@ fn sign_file_rejects_non_macho() {
     ));
     // The file must be left untouched.
     assert_eq!(std::fs::read(&path).unwrap(), b"#!/bin/sh\necho hello\n");
+}
+
+// ---------------------------------------------------------------------------
+// In-place signing.
+// ---------------------------------------------------------------------------
+
+/// Options equivalent to
+/// `codesign --sign - --force --preserve-metadata=identifier,entitlements`.
+fn preserving_options() -> AdhocSignOptions<'static> {
+    AdhocSignOptions::new(Identifier::Preserve {
+        fallback: "fallback",
+    })
+    .with_entitlements(Entitlements::Preserve)
+}
+
+/// Patch a byte in the code of a binary, as prefix replacement does, which
+/// invalidates its signature.
+fn patched_fixture(name: &str) -> Vec<u8> {
+    let mut data = fixture(name);
+    data[0x2000] ^= 0xff;
+    assert!(verify(&data).is_err());
+    data
+}
+
+/// A seekable in-memory file that records the offset and length of every
+/// write.
+struct RecordingFile {
+    inner: Cursor<Vec<u8>>,
+    writes: Vec<(u64, usize)>,
+}
+
+impl RecordingFile {
+    fn new(data: Vec<u8>) -> Self {
+        RecordingFile {
+            inner: Cursor::new(data),
+            writes: Vec::new(),
+        }
+    }
+}
+
+impl Read for RecordingFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl Write for RecordingFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.writes
+            .push((self.inner.position() - written as u64, written));
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for RecordingFile {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// For binaries signed by `codesign --sign -`, the existing allocation is
+/// exactly what a fresh signature gets, so signing a patched binary in place
+/// gives the same file as signing it in memory.
+#[rstest]
+#[case::bzip2("conda-repackaged/bzip2")]
+#[case::openssl("conda-repackaged/openssl")]
+#[case::zstd("conda-repackaged/zstd")]
+#[case::ruby("conda-repackaged/ruby")]
+fn sign_in_place_matches_in_memory(#[case] name: &str) {
+    let patched = patched_fixture(name);
+    let in_memory = adhoc_sign(patched.clone(), &preserving_options()).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("binary");
+    std::fs::write(&path, &patched).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    adhoc_sign_in_place(&mut file, &preserving_options()).unwrap();
+    drop(file);
+
+    let on_disk = std::fs::read(&path).unwrap();
+    assert!(on_disk == in_memory, "{name}: in-place output differs");
+    assert_eq!(
+        verify(&on_disk).unwrap()[0].identifier,
+        verify(&fixture(name)).unwrap()[0].identifier
+    );
+}
+
+/// Signatures with more room than a fresh one keep their allocation and
+/// still verify, with the identifier and file length unchanged.
+#[rstest]
+#[case::xmllint("conda-repackaged/xmllint")]
+#[case::patchelf("conda-repackaged/patchelf")]
+#[case::python("conda-repackaged/python3.13")]
+#[case::hardened("test_exe_hardened")]
+fn sign_in_place_reuses_a_larger_allocation(#[case] name: &str) {
+    let patched = patched_fixture(name);
+    let mut file = Cursor::new(patched.clone());
+    adhoc_sign_in_place(&mut file, &preserving_options()).unwrap();
+    let signed = file.into_inner();
+
+    assert_eq!(signed.len(), patched.len());
+    assert_eq!(
+        verify(&signed).unwrap()[0].identifier,
+        verify(&fixture(name)).unwrap()[0].identifier
+    );
+}
+
+/// Re-signing after a one-byte patch writes the changed page hash and
+/// nothing else, and re-signing a valid signature writes nothing at all.
+#[rstest]
+#[case::bzip2("conda-repackaged/bzip2")]
+#[case::openssl("conda-repackaged/openssl")]
+#[case::zstd("conda-repackaged/zstd")]
+#[case::ruby("conda-repackaged/ruby")]
+fn sign_in_place_writes_only_changed_blocks(#[case] name: &str) {
+    let mut unchanged = RecordingFile::new(fixture(name));
+    adhoc_sign_in_place(&mut unchanged, &preserving_options()).unwrap();
+    assert_eq!(unchanged.writes, []);
+
+    let patched = patched_fixture(name);
+    let code_limit = verify(&fixture(name)).unwrap()[0].code_limit;
+    let mut file = RecordingFile::new(patched.clone());
+    adhoc_sign_in_place(&mut file, &preserving_options()).unwrap();
+
+    // The 32-byte hash slot lies in one 4 KiB block, or straddles two.
+    assert!(!file.writes.is_empty());
+    let written: usize = file.writes.iter().map(|(_, len)| len).sum();
+    assert!(written <= 2 * 4096, "{name}: wrote {written} bytes");
+    for &(offset, len) in &file.writes {
+        assert!(offset >= code_limit, "{name}: wrote code at {offset}");
+        assert!(len <= 4096 && offset / 4096 == (offset + len as u64 - 1) / 4096);
+    }
+    verify(file.inner.get_ref()).unwrap();
+}
+
+/// Sign `data` in place, expecting a failure that leaves it untouched.
+fn sign_in_place_err(data: Vec<u8>, options: &AdhocSignOptions<'_>) -> SignError {
+    let mut file = RecordingFile::new(data.clone());
+    let err = adhoc_sign_in_place(&mut file, options).unwrap_err();
+    assert_eq!(file.writes, []);
+    assert!(file.inner.into_inner() == data);
+    err
+}
+
+#[test]
+fn sign_in_place_rejects_layout_changes_without_writing() {
+    let options = preserving_options();
+    let unsigned = sign_in_place_err(fixture("test_exe_unsigned"), &options);
+    assert!(
+        matches!(unsigned, SignError::InPlaceUnsupported(_)),
+        "{unsigned}"
+    );
+    let fat = sign_in_place_err(fixture("test_exe_fat"), &options);
+    assert!(matches!(fat, SignError::InPlaceUnsupported(_)), "{fat}");
+    let not_macho = sign_in_place_err(b"#!/bin/sh\necho hello\n".to_vec(), &options);
+    assert!(matches!(not_macho, SignError::NotMachO), "{not_macho}");
+}
+
+/// A signature that outgrows the existing allocation needs the file to grow.
+#[test]
+fn sign_in_place_rejects_signature_that_does_not_fit() {
+    // The linker allocates no room beyond its own, smaller signature.
+    let linker_signed = sign_in_place_err(fixture("test_exe_linker_signed"), &preserving_options());
+    assert!(
+        matches!(linker_signed, SignError::SignatureDoesNotFit { .. }),
+        "{linker_signed}"
+    );
+
+    let identifier = "a".repeat(2048);
+    let grown = sign_in_place_err(
+        patched_fixture("conda-repackaged/bzip2"),
+        &AdhocSignOptions::new(&identifier),
+    );
+    assert!(
+        matches!(grown, SignError::SignatureDoesNotFit { .. }),
+        "{grown}"
+    );
 }
 
 // ---------------------------------------------------------------------------
